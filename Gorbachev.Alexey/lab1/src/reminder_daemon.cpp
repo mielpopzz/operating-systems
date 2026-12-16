@@ -134,6 +134,40 @@ void ReminderDaemon::load_config() {
     log(LOG_INFO, "Configuration loaded: " + std::to_string(events_.size()) + " reminder(s)");
 }
 
+// Persist consumed one-shot events and the next occurrence of repeating ones.
+// This makes a subsequent SIGHUP/restart observe the updated schedule.
+void ReminderDaemon::save_config() {
+    // add_event.sh takes an exclusive flock on this same inode before appending.
+    const int fd = ::open(config_path_.c_str(), O_RDWR | O_CREAT, 0644);
+    if (fd < 0) throw std::runtime_error("cannot open config for update: " + config_path_);
+    if (::flock(fd, LOCK_EX) < 0) {
+        ::close(fd);
+        throw std::runtime_error("cannot lock config");
+    }
+    if (::ftruncate(fd, 0) < 0 || ::lseek(fd, 0, SEEK_SET) < 0) {
+        ::flock(fd, LOCK_UN); ::close(fd);
+        throw std::runtime_error("cannot truncate config");
+    }
+    bool ok = true;
+    for (const auto& event : events_) {
+        std::string line = event.date + " " + event.time + " ";
+        if (event.repeat != '-') line += "-" + std::string(1, event.repeat) + " ";
+        line += event.message + "\n";
+        const char* data = line.data();
+        std::size_t left = line.size();
+        while (left) {
+            const ssize_t n = ::write(fd, data, left);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { ok = false; break; }
+            data += n; left -= static_cast<std::size_t>(n);
+        }
+        if (!ok) break;
+    }
+    ::flock(fd, LOCK_UN);
+    ::close(fd);
+    if (!ok) throw std::runtime_error("failed to persist config");
+}
+
 void ReminderDaemon::daemonize() {
     const pid_t child = ::fork();
     if (child < 0) throw std::runtime_error("fork failed: " + std::string(std::strerror(errno)));
@@ -158,33 +192,47 @@ void ReminderDaemon::daemonize() {
 
 void ReminderDaemon::install_pid_file() {
     pid_path_ = "/tmp/reminderd-" + std::to_string(::getuid()) + ".pid";
+    const std::string lock_path = pid_path_ + ".lock";
 
-    // A previous instance is asked to stop, as required by the assignment.
+    // Read and stop a previous instance before taking the persistent lock.
     std::ifstream old(pid_path_);
     pid_t old_pid = 0;
     if (old >> old_pid && old_pid > 1 && old_pid != ::getpid()) {
-        const std::string proc = "/proc/" + std::to_string(old_pid);
-        if (fs::exists(proc)) {
-            ::kill(old_pid, SIGTERM);
-            for (int i = 0; i < 30 && fs::exists(proc); ++i) ::usleep(100000);
+        const std::string process_dir = "/proc/" + std::to_string(old_pid);
+        if (fs::exists(process_dir)) {
+            if (::kill(old_pid, SIGTERM) < 0 && errno != ESRCH) {
+                throw std::runtime_error("cannot stop previous daemon");
+            }
         }
     }
 
-    const int fd = ::open(pid_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0640);
-    if (fd < 0) throw std::runtime_error("cannot create pid file");
-    if (::flock(fd, LOCK_EX | LOCK_NB) < 0) {
-        ::close(fd);
-        throw std::runtime_error("another daemon holds the pid-file lock");
+    // Lock a separate, persistent inode. The PID file itself may be unlinked
+    // by the previous daemon during shutdown, so it must not carry the lock.
+    pid_lock_fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0640);
+    if (pid_lock_fd_ < 0) throw std::runtime_error("cannot open pid lock file");
+
+    bool locked = false;
+    for (int attempt = 0; attempt < 60; ++attempt) {
+        if (::flock(pid_lock_fd_, LOCK_EX | LOCK_NB) == 0) {
+            locked = true;
+            break;
+        }
+        if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) {
+            throw std::runtime_error("cannot lock pid file");
+        }
+        ::usleep(100000);
     }
+    if (!locked) throw std::runtime_error("previous daemon did not release its lock");
+
+    const int pid_fd = ::open(pid_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0640);
+    if (pid_fd < 0) throw std::runtime_error("cannot create pid file");
     const std::string pid = std::to_string(::getpid()) + "\n";
-    if (::write(fd, pid.data(), pid.size()) != static_cast<ssize_t>(pid.size())) {
-        ::close(fd);
+    const ssize_t written = ::write(pid_fd, pid.data(), pid.size());
+    ::close(pid_fd);
+    if (written != static_cast<ssize_t>(pid.size())) {
         throw std::runtime_error("cannot write pid file");
     }
-    // Keep the descriptor open for the daemon lifetime to retain the lock.
-    pid_lock_fd_ = fd;
 }
-
 void ReminderDaemon::remove_pid_file() noexcept {
     if (!pid_path_.empty()) {
         std::error_code ec;
@@ -204,6 +252,10 @@ void ReminderDaemon::launch_terminal(const std::string& message) {
     // The terminal is started as the logged-in user; no shell interpolation of message.
     const pid_t child = ::fork();
     if (child == 0) {
+        if (::setsid() < 0) _exit(127);
+        const pid_t grandchild = ::fork();
+        if (grandchild < 0) _exit(127);
+        if (grandchild > 0) _exit(0);
         const char* terminal = std::getenv("TERMINAL");
         if (!terminal || !*terminal) terminal = "x-terminal-emulator";
         ::execlp(terminal, terminal, "-e", "sh", "-c",
@@ -242,14 +294,17 @@ void ReminderDaemon::advance_event(ReminderEvent& event) {
 }
 
 void ReminderDaemon::process_due_events() {
+    bool changed = false;
     for (auto& event : events_) {
         if (event.message.empty() || !is_due(event)) continue;
         launch_terminal(event.message);
         log(LOG_INFO, "Reminder delivered: " + event.message);
         advance_event(event);
+        changed = true;
     }
     events_.erase(std::remove_if(events_.begin(), events_.end(),
         [](const ReminderEvent& e) { return e.message.empty(); }), events_.end());
+    if (changed) save_config();
 }
 
 void ReminderDaemon::run(const std::string& config_path) {

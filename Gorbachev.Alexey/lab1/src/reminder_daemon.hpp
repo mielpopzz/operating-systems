@@ -28,6 +28,7 @@ private:
 
     void daemonize();
     void load_config();
+    void save_config();
     void install_pid_file();
     void remove_pid_file() noexcept;
     void log(int priority, const std::string& message) const;
